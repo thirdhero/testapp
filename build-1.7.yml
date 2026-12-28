@@ -1,0 +1,1372 @@
+name: Build Torch APK
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Write project files
+        run: |
+          mkdir -p torch/app torch/app/src/main torch/app/src/main/java/com/example/torch torch/app/src/main/res/layout torch/app/src/main/res/values
+          cat > torch/app/build.gradle.kts <<'EOF_FILE'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.example.torch"
+              compileSdk = 35
+
+              defaultConfig {
+                  applicationId = "com.example.torch"
+                  minSdk = 24
+                  targetSdk = 35
+                  versionCode = 8
+                  versionName = "1.7"
+              }
+
+              buildTypes {
+                  release {
+                      isMinifyEnabled = false
+                  }
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
+          }
+
+          dependencies {
+              implementation("androidx.core:core-ktx:1.13.1")
+              implementation("androidx.appcompat:appcompat:1.7.0")
+              implementation("com.google.android.material:material:1.12.0")
+          }
+          EOF_FILE
+          cat > torch/app/src/main/AndroidManifest.xml <<'EOF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+              xmlns:tools="http://schemas.android.com/tools">
+
+              <uses-feature
+                  android:name="android.hardware.camera.flash"
+                  android:required="false" />
+
+              <uses-permission android:name="android.permission.CAMERA" />
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+              <uses-permission android:name="android.permission.PACKAGE_USAGE_STATS"
+                  tools:ignore="ProtectedPermissions" />
+
+              <application
+                  android:allowBackup="true"
+                  android:label="@string/app_name"
+                  android:supportsRtl="true"
+                  android:theme="@style/Theme.Torch">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+                  <service
+                      android:name=".LoggerService"
+                      android:exported="false"
+                      android:foregroundServiceType="specialUse" />
+              </application>
+
+          </manifest>
+          EOF_FILE
+          cat > torch/app/src/main/java/com/example/torch/LoggerService.kt <<'EOF_FILE'
+          package com.example.torch
+
+          import android.app.Notification
+          import android.content.ContentValues
+          import android.os.Environment
+          import android.provider.MediaStore
+          import java.io.BufferedReader
+          import java.io.InputStreamReader
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.Service
+          import android.app.usage.UsageStatsManager
+          import android.Manifest
+          import android.content.ContentValues
+          import android.content.Context
+          import android.os.Environment
+          import android.provider.MediaStore
+          import java.io.BufferedReader
+          import java.io.InputStreamReader
+          import android.content.pm.PackageManager
+          import androidx.core.app.ActivityCompat
+          import androidx.core.content.ContextCompat
+          import android.content.Intent
+          import android.graphics.Color
+          import android.graphics.PixelFormat
+          import android.graphics.drawable.GradientDrawable
+          import android.hardware.camera2.CameraCharacteristics
+          import android.hardware.camera2.CameraManager
+          import android.os.Build
+          import android.os.Handler
+          import android.os.IBinder
+          import android.os.Looper
+          import android.util.Log
+          import android.view.Gravity
+          import android.view.MotionEvent
+          import android.view.WindowManager
+          import android.widget.TextView
+          import android.widget.Toast
+          import androidx.core.app.NotificationCompat
+          import java.io.File
+          import java.text.SimpleDateFormat
+          import java.util.Date
+          import java.util.Locale
+          import kotlin.math.abs
+
+          class LoggerService : Service() {
+
+              private lateinit var wm: WindowManager
+              private lateinit var cm: CameraManager
+              private var floatView: TextView? = null
+              private var floatBg: GradientDrawable? = null
+              private var recording = false
+              private val handler = Handler(Looper.getMainLooper())
+              private val lastPolled = mutableMapOf<String, Int>()
+              private var lastTopApp = ""
+              private var logFile: File? = null
+              private val sdf = SimpleDateFormat("HH:mm:ss.SSS", Locale.US)
+
+              private fun now() = sdf.format(Date())
+
+              private fun topApp(): String {
+                  return try {
+                      val usm = getSystemService(Context.USAGE_STATS_SERVICE) as UsageStatsManager
+                      val end = System.currentTimeMillis()
+                      val list = usm.queryUsageStats(UsageStatsManager.INTERVAL_DAILY, end - 15000, end)
+                      if (list.isNullOrEmpty()) return "usage-access-not-granted"
+                      list.maxByOrNull { it.lastTimeUsed }?.packageName ?: "?"
+                  } catch (e: Exception) {
+                      "usage-error"
+                  }
+              }
+
+              private fun log(line: String) {
+                  val full = now() + " " + line
+                  try { logFile?.appendText(full + "\n") } catch (e: Exception) {}
+                  Log.d("TorchSpy", full)
+              }
+
+              private val torchCallback = object : CameraManager.TorchCallback() {
+                  override fun onTorchModeChanged(id: String, enabled: Boolean) {
+                      log("CALLBACK torchMode cam=" + id + " enabled=" + enabled + " app=" + topApp())
+                  }
+                  override fun onTorchStrengthLevelChanged(id: String, newStrengthLevel: Int) {
+                      log("CALLBACK strength cam=" + id + " level=" + newStrengthLevel + " app=" + topApp())
+                  }
+                  override fun onTorchModeUnavailable(id: String) {
+                      log("CALLBACK unavailable cam=" + id + " app=" + topApp())
+                  }
+              }
+
+              private val pollRunnable = object : Runnable {
+                  override fun run() {
+                      if (recording) {
+                          try {
+                              for (id in cm.cameraIdList) {
+                                  if (Build.VERSION.SDK_INT >= 33) {
+                                      try {
+                                          val v = cm.getTorchStrengthLevel(id)
+                                          val prev = lastPolled[id]
+                                          if (prev == null || prev != v) {
+                                              log("POLL cam=" + id + " strength=" + v + " was=" + (prev?.toString() ?: "?") + " app=" + topApp())
+                                              lastPolled[id] = v
+                                          }
+                                      } catch (e: Exception) {}
+                                  }
+                              }
+                              val app = topApp()
+                              if (app != lastTopApp) {
+                                  log("FOREGROUND app=" + app)
+                                  lastTopApp = app
+                              }
+                          } catch (e: Exception) {
+                              log("POLL error " + e.message)
+                          }
+                          handler.postDelayed(this, 250)
+                      }
+                  }
+              }
+
+              override fun onCreate() {
+                  super.onCreate()
+                  wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+                  cm = getSystemService(Context.CAMERA_SERVICE) as CameraManager
+                  logFile = File(getExternalFilesDir(null), "torch-spy-log.txt")
+                  createChannel()
+                  startForeground(1, buildNotification())
+                  cm.registerTorchCallback(torchCallback, Handler(Looper.getMainLooper()))
+                  showFloat()
+              }
+
+              private fun createChannel() {
+                  if (Build.VERSION.SDK_INT >= 26) {
+                      val ch = NotificationChannel("logger", "Torch logger", NotificationManager.IMPORTANCE_LOW)
+                      (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).createNotificationChannel(ch)
+                  }
+              }
+
+              private fun buildNotification(): Notification {
+                  return NotificationCompat.Builder(this, "logger")
+                      .setContentTitle("Torch logger running")
+                      .setContentText("Tap the floating button to start / stop logging")
+                      .setSmallIcon(android.R.drawable.ic_menu_info_details)
+                      .build()
+              }
+
+              private fun showFloat() {
+                  val tv = TextView(this)
+                  tv.text = "● LOG"
+                  tv.setTextColor(Color.WHITE)
+                  tv.textSize = 14f
+                  tv.setPadding(28, 28, 28, 28)
+                  val bg = GradientDrawable()
+                  bg.shape = GradientDrawable.OVAL
+                  bg.setColor(Color.parseColor("#1E88E5"))
+                  tv.background = bg
+                  floatBg = bg
+                  floatView = tv
+                  val params = WindowManager.LayoutParams(
+                      WindowManager.LayoutParams.WRAP_CONTENT,
+                      WindowManager.LayoutParams.WRAP_CONTENT,
+                      if (Build.VERSION.SDK_INT >= 26) WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY else WindowManager.LayoutParams.TYPE_PHONE,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+                      PixelFormat.TRANSLUCENT
+                  )
+                  params.gravity = Gravity.TOP or Gravity.START
+                  params.x = 80
+                  params.y = 400
+                  var initialX = 0
+                  var initialY = 0
+                  var initialTouchX = 0f
+                  var initialTouchY = 0f
+                  var moved = false
+                  tv.setOnTouchListener { _, event ->
+                      when (event.action) {
+                          MotionEvent.ACTION_DOWN -> {
+                              initialX = params.x
+                              initialY = params.y
+                              initialTouchX = event.rawX
+                              initialTouchY = event.rawY
+                              moved = false
+                              true
+                          }
+                          MotionEvent.ACTION_MOVE -> {
+                              params.x = initialX + (event.rawX - initialTouchX).toInt()
+                              params.y = initialY + (event.rawY - initialTouchY).toInt()
+                              if (abs(event.rawX - initialTouchX) > 12 || abs(event.rawY - initialTouchY) > 12) moved = true
+                              wm.updateViewLayout(tv, params)
+                              true
+                          }
+                          MotionEvent.ACTION_UP -> {
+                              if (!moved) toggleRecording()
+                              true
+                          }
+                          else -> false
+                      }
+                  }
+                  wm.addView(tv, params)
+              }
+
+              private fun dumpToDownloads() {
+                  Thread {
+                      val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
+                      val name = "torch-full-dump-" + stamp + ".txt"
+                      val out = StringBuilder()
+                      out.append("Torch full dump " + stamp + "\n")
+                      out.append("Android " + Build.VERSION.SDK_INT + " model " + Build.MODEL + " " + Build.MANUFACTURER + "\n\n")
+                      out.append("=== CAMERA CHARACTERISTICS (all keys) ===\n")
+                      try {
+                          for (id in cm.cameraIdList) {
+                              out.append("--- camera " + id + " ---\n")
+                              val c = cm.getCameraCharacteristics(id)
+                              for (key in c.keys) {
+                                  try { out.append(key.name + " = " + c.get(key) + "\n") } catch (e: Exception) { out.append(key.name + " = <error>\n") }
+                              }
+                          }
+                      } catch (e: Exception) { out.append("camera dump error " + e.message + "\n") }
+                      out.append("\n=== LOGCAT (what this app is allowed to see) ===\n")
+                      var lines = 0
+                      var sawCamera = false
+                      try {
+                          val proc = Runtime.getRuntime().exec(arrayOf("logcat", "-d", "-v", "threadtime"))
+                          val br = BufferedReader(InputStreamReader(proc.inputStream))
+                          var line: String?
+                          while (br.readLine().also { line = it } != null) { out.append(line).append("\n"); lines++; if (line!!.contains("com.android.camera")) sawCamera = true }
+                          br.close()
+                      } catch (e: Exception) { out.append("logcat error " + e.message + "\n") }
+                      out.append("--- logcat lines=" + lines + " sawCameraApp=" + sawCamera + " ---\n")
+                      if (!sawCamera) out.append("FULL LOGCAT NOT GRANTED: only Torch's own logs. Grant via wireless debugging / Shizuku / ADB: adb shell pm grant com.example.torch android.permission.READ_LOGS\n")
+                      out.append("\n=== SYSFS LEDS ===\n")
+                      try {
+                          val leds = File("/sys/class/leds")
+                          val names = leds.list() ?: arrayOf<String>()
+                          for (n in names) {
+                              fun rq(path: String): String { return try { File(path).readText().trim() } catch (e: Exception) { "<unreadable>" } }
+                              out.append(n + " brightness=" + rq("/sys/class/leds/" + n + "/brightness") + " max=" + rq("/sys/class/leds/" + n + "/max_brightness") + "\n")
+                          }
+                          if (names.isEmpty()) out.append("no leds listed\n")
+                      } catch (e: Exception) { out.append("leds error " + e.message + "\n") }
+                      out.append("\n=== TORCH SPY LOG ===\n")
+                      try { val f = logFile; out.append(if (f != null && f.exists()) f.readText() else "no spy log yet\n") } catch (e: Exception) { out.append("spy log error\n") }
+                      out.append("\n=== END ===\n")
+                      try {
+                          val values = ContentValues()
+                          values.put(MediaStore.MediaColumns.DISPLAY_NAME, name)
+                          values.put(MediaStore.MediaColumns.MIME_TYPE, "text/plain")
+                          values.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                          val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                          if (uri != null) contentResolver.openOutputStream(uri)?.use { it.write(out.toString().toByteArray()) }
+                          Handler(Looper.getMainLooper()).post { Toast.makeText(this, "Full dump saved to Downloads: " + name, Toast.LENGTH_LONG).show() }
+                      } catch (e: Exception) {
+                          Handler(Looper.getMainLooper()).post { Toast.makeText(this, "Dump save failed: " + e.message, Toast.LENGTH_LONG).show() }
+                      }
+                  }.start()
+              }
+
+              private fun toggleRecording() {
+                  val tv = floatView ?: return
+                  if (!recording) {
+                      recording = true
+                      lastPolled.clear()
+                      lastTopApp = ""
+                      log("=== START LOG app=" + topApp() + " ===")
+                      dumpCameras()
+                      handler.post(pollRunnable)
+                      tv.text = "■ STOP"
+                      floatBg?.setColor(Color.parseColor("#D32F2F"))
+                      Toast.makeText(this, "Logging started", Toast.LENGTH_SHORT).show()
+                  } else {
+                      log("=== STOP LOG ===")
+                      recording = false
+                      dumpToDownloads()
+                      handler.removeCallbacks(pollRunnable)
+                      tv.text = "● LOG"
+                      floatBg?.setColor(Color.parseColor("#1E88E5"))
+                      Toast.makeText(this, "Log saved - open Torch app, View log", Toast.LENGTH_LONG).show()
+                  }
+              }
+
+              private fun dumpCameras() {
+                  try {
+                      for (id in cm.cameraIdList) {
+                          val c = cm.getCameraCharacteristics(id)
+                          val flash = c.get(CameraCharacteristics.FLASH_INFO_AVAILABLE)
+                          val facing = c.get(CameraCharacteristics.LENS_FACING)
+                          var max = 1
+                          var def = 1
+                          if (Build.VERSION.SDK_INT >= 33) {
+                              max = c.get(CameraCharacteristics.FLASH_INFO_STRENGTH_MAXIMUM_LEVEL) ?: 1
+                              def = c.get(CameraCharacteristics.FLASH_INFO_STRENGTH_DEFAULT_LEVEL) ?: 1
+                          }
+                          log("CAMERA id=" + id + " flash=" + flash + " facing=" + facing + " max=" + max + " def=" + def)
+                      }
+                  } catch (e: Exception) {
+                      log("CAMERA dump error " + e.message)
+                  }
+              }
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  return START_STICKY
+              }
+
+              override fun onBind(intent: Intent?): IBinder? = null
+
+              override fun onDestroy() {
+                  super.onDestroy()
+                  handler.removeCallbacks(pollRunnable)
+                  try { cm.unregisterTorchCallback(torchCallback) } catch (e: Exception) {}
+                  try { floatView?.let { wm.removeView(it) } } catch (e: Exception) {}
+                  stopForeground(true)
+              }
+          }
+          EOF_FILE
+          cat > torch/app/src/main/java/com/example/torch/CameraTorch.kt <<'EOF_FILE'
+          package com.example.torch
+
+          import android.Manifest
+          import android.content.ContentValues
+          import android.content.Context
+          import android.os.Environment
+          import android.provider.MediaStore
+          import java.io.BufferedReader
+          import java.io.InputStreamReader
+          import android.content.pm.PackageManager
+          import androidx.core.app.ActivityCompat
+          import androidx.core.content.ContextCompat
+          import android.graphics.SurfaceTexture
+          import android.hardware.camera2.CameraCaptureSession
+          import android.hardware.camera2.CameraCharacteristics
+          import android.hardware.camera2.CameraDevice
+          import android.hardware.camera2.CameraManager
+          import android.hardware.camera2.CameraMetadata
+          import android.hardware.camera2.CaptureRequest
+          import android.os.Build
+          import android.os.Handler
+          import android.view.Surface
+          import java.io.File
+          import java.text.SimpleDateFormat
+          import java.util.Date
+          import java.util.Locale
+
+          class CameraTorch(private val context: Context, private val onInfo: (String) -> Unit) {
+              private var cm: CameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+              private var device: CameraDevice? = null
+              private var session: CameraCaptureSession? = null
+              private var surface: Surface? = null
+              private var texture: SurfaceTexture? = null
+              private var cameraId: String? = null
+              var torchMax = 7
+              var torchDefault = 3
+              var isOn = false
+              var level = 7
+              private val sdf = SimpleDateFormat("HH:mm:ss.SSS", Locale.US)
+              private fun fileLog(line: String) {
+                  try {
+                      val f = File(context.getExternalFilesDir(null), "torch-spy-log.txt")
+                      f.appendText(sdf.format(Date()) + " CAMTORCH " + line + "\n")
+                  } catch (e: Exception) {}
+              }
+
+              fun probe(): String {
+                  var out = ""
+                  try {
+                      for (id in cm.cameraIdList) {
+                          val c = cm.getCameraCharacteristics(id)
+                          val flash = c.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+                          val back = c.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_BACK
+                          if (!flash || !back) continue
+                          cameraId = id
+                          val mgrMax = if (Build.VERSION.SDK_INT >= 33) c.get(CameraCharacteristics.FLASH_INFO_STRENGTH_MAXIMUM_LEVEL) ?: 1 else 1
+                          var capMax = mgrMax
+                          var capDef = 3
+                          if (Build.VERSION.SDK_INT >= 35) {
+                              try { capMax = c.get(CameraCharacteristics.FLASH_TORCH_STRENGTH_MAX_LEVEL) ?: mgrMax } catch (e: Exception) {}
+                              try { capDef = c.get(CameraCharacteristics.FLASH_TORCH_STRENGTH_DEFAULT_LEVEL) ?: 3 } catch (e: Exception) {}
+                          }
+                          torchMax = capMax.coerceAtLeast(1)
+                          torchDefault = capDef.coerceIn(1, torchMax)
+                          level = torchMax
+                          out = "cam " + id + " manager max=" + mgrMax + " capture torch max=" + torchMax + " def=" + torchDefault
+                      }
+                  } catch (e: Exception) {
+                      out = "probe error " + e.message
+                  }
+                  fileLog("PROBE " + out)
+                  return out
+              }
+
+              fun turnOn(newLevel: Int, handler: Handler) {
+                  level = newLevel.coerceIn(1, torchMax)
+                  val id = cameraId ?: run { onInfo("No back flash camera found"); return }
+                  if (isOn) { applyLevel(handler); return }
+                  try {
+                      cm.openCamera(id, object : CameraDevice.StateCallback() {
+                          override fun onOpened(d: CameraDevice) {
+                              device = d
+                              try {
+                                  val tex = SurfaceTexture(0)
+                                  tex.setDefaultBufferSize(640, 480)
+                                  texture = tex
+                                  val surf = Surface(tex)
+                                  surface = surf
+                                  val builder = d.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
+                                  builder.addTarget(surf)
+                                  builder.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
+                                  builder.set(CaptureRequest.FLASH_MODE, CameraMetadata.FLASH_MODE_TORCH)
+                                  if (Build.VERSION.SDK_INT >= 35) {
+                                      try { builder.set(CaptureRequest.FLASH_STRENGTH_LEVEL, level) } catch (e: Exception) {}
+                                  }
+                                  d.createCaptureSession(listOf(surf), object : CameraCaptureSession.StateCallback() {
+                                      override fun onConfigured(s: CameraCaptureSession) {
+                                          session = s
+                                          isOn = true
+                                          try { s.setRepeatingRequest(builder.build(), null, handler) } catch (e: Exception) { onInfo("Camera torch start failed: " + e.message) }
+                                          fileLog("ON level=" + level + " max=" + torchMax)
+                                          onInfo("Camera torch ON level " + level + " of " + torchMax)
+                                      }
+                                      override fun onConfigureFailed(s: CameraCaptureSession) { onInfo("Camera session failed to configure") }
+                                  }, handler)
+                              } catch (e: Exception) { onInfo("Camera torch failed: " + e.message) }
+                          }
+                          override fun onDisconnected(d: CameraDevice) { close() }
+                          override fun onError(d: CameraDevice, error: Int) { onInfo("Camera error " + error); close() }
+                      }, handler)
+                  } catch (e: SecurityException) {
+                      fileLog("ERROR camera permission denied")
+                      onInfo("Camera permission needed - allow Camera permission for Torch, then try again")
+                  } catch (e: Exception) {
+                      onInfo("Camera torch failed: " + e.message)
+                  }
+              }
+
+              fun applyLevel(handler: Handler) {
+                  val d = device ?: return
+                  val s = session ?: return
+                  val surf = surface ?: return
+                  try {
+                      val builder = d.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
+                      builder.addTarget(surf)
+                      builder.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
+                      builder.set(CaptureRequest.FLASH_MODE, CameraMetadata.FLASH_MODE_TORCH)
+                      if (Build.VERSION.SDK_INT >= 35) {
+                          try { builder.set(CaptureRequest.FLASH_STRENGTH_LEVEL, level) } catch (e: Exception) {}
+                      }
+                      s.setRepeatingRequest(builder.build(), null, handler)
+                      fileLog("LEVEL " + level + " of " + torchMax)
+                      onInfo("Camera torch level " + level + " of " + torchMax)
+                  } catch (e: Exception) { onInfo("Camera torch level failed: " + e.message) }
+              }
+
+              fun turnOff() {
+                  try { session?.stopRepeating() } catch (e: Exception) {}
+                  try { session?.close() } catch (e: Exception) {}
+                  session = null
+                  try { device?.close() } catch (e: Exception) {}
+                  device = null
+                  try { surface?.release() } catch (e: Exception) {}
+                  surface = null
+                  try { texture?.release() } catch (e: Exception) {}
+                  texture = null
+                  isOn = false
+                  fileLog("OFF")
+                  onInfo("Camera torch OFF")
+              }
+
+              private fun close() { turnOff() }
+          }
+          EOF_FILE
+          cat > torch/app/src/main/java/com/example/torch/MainActivity.kt <<'EOF_FILE'
+          package com.example.torch
+
+          import android.Manifest
+          import android.content.ContentValues
+          import android.content.Context
+          import android.os.Environment
+          import android.provider.MediaStore
+          import java.io.BufferedReader
+          import java.io.InputStreamReader
+          import android.content.pm.PackageManager
+          import androidx.core.app.ActivityCompat
+          import androidx.core.content.ContextCompat
+          import android.content.Intent
+          import android.hardware.camera2.CameraCharacteristics
+          import android.hardware.camera2.CameraManager
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Bundle
+          import android.os.Handler
+          import android.os.Looper
+          import android.provider.Settings
+          import android.view.View
+          import android.view.WindowManager
+          import android.widget.Button
+          import android.widget.SeekBar
+          import android.widget.TextView
+          import android.widget.Toast
+          import androidx.activity.OnBackPressedCallback
+          import androidx.appcompat.app.AppCompatActivity
+          import java.io.File
+          import java.text.SimpleDateFormat
+          import java.util.Date
+          import java.util.Locale
+
+          class MainActivity : AppCompatActivity() {
+
+              private lateinit var cm: CameraManager
+              private var cameraId: String? = null
+              private var maxLevel = 1
+              private var level = 1
+              private var torchOn = false
+              private val mainHandler = Handler(Looper.getMainLooper())
+              private var applyRunnable: Runnable? = null
+              private var requestedLevel = 1
+              private var debugInfo = ""
+
+              private lateinit var toggle: Button
+              private lateinit var seek: SeekBar
+              private lateinit var levelText: TextView
+              private lateinit var infoText: TextView
+              private lateinit var overlay: View
+              private lateinit var screenSeek: SeekBar
+              private lateinit var logText: TextView
+              private lateinit var camTorch: CameraTorch
+              private lateinit var camSeek: SeekBar
+              private lateinit var camLevelText: TextView
+              private lateinit var camInfoText: TextView
+              private lateinit var camProbeText: TextView
+              private lateinit var camToggle: Button
+              private lateinit var backCallback: OnBackPressedCallback
+
+              private val torchCallback = object : CameraManager.TorchCallback() {
+                  override fun onTorchModeChanged(id: String, enabled: Boolean) {
+                      if (id != cameraId) return
+                      torchOn = enabled
+                      render()
+                  }
+                  override fun onTorchStrengthLevelChanged(id: String, newStrengthLevel: Int) {
+                      if (id != cameraId) return
+                      level = newStrengthLevel.coerceIn(1, maxLevel)
+                      render()
+                  }
+              }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  setContentView(R.layout.activity_main)
+
+                  toggle = findViewById(R.id.toggle)
+                  seek = findViewById(R.id.seek)
+                  levelText = findViewById(R.id.levelText)
+                  infoText = findViewById(R.id.infoText)
+                  overlay = findViewById(R.id.overlay)
+                  screenSeek = findViewById(R.id.screenSeek)
+                  logText = findViewById(R.id.logText)
+
+                  cm = getSystemService(Context.CAMERA_SERVICE) as CameraManager
+                  findTorchCamera()
+                  setUpTorchControls()
+                  setUpScreenLight()
+                  setUpLogger()
+                  setUpCameraTorch()
+
+                  cm.registerTorchCallback(torchCallback, Handler(Looper.getMainLooper()))
+              }
+
+              private fun logFile(): File = File(getExternalFilesDir(null), "torch-spy-log.txt")
+
+              private fun setUpLogger() {
+                  findViewById<Button>(R.id.overlayBtn).setOnClickListener {
+                      if (Build.VERSION.SDK_INT >= 23 && !Settings.canDrawOverlays(this)) {
+                          Toast.makeText(this, "Allow Torch to display over other apps, then come back", Toast.LENGTH_LONG).show()
+                          val intent = Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + packageName))
+                          startActivity(intent)
+                      } else {
+                          Toast.makeText(this, "Overlay permission already granted", Toast.LENGTH_SHORT).show()
+                      }
+                  }
+                  findViewById<Button>(R.id.usageBtn).setOnClickListener {
+                      Toast.makeText(this, "Turn on Usage access for Torch, so the log can name the Camera app", Toast.LENGTH_LONG).show()
+                      startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS))
+                  }
+                  findViewById<Button>(R.id.startLoggerBtn).setOnClickListener {
+                      if (Build.VERSION.SDK_INT >= 23 && !Settings.canDrawOverlays(this)) {
+                          Toast.makeText(this, "Grant overlay permission first", Toast.LENGTH_LONG).show()
+                          val intent = Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + packageName))
+                          startActivity(intent)
+                          return@setOnClickListener
+                      }
+                      val intent = Intent(this, LoggerService::class.java)
+                      if (Build.VERSION.SDK_INT >= 26) startForegroundService(intent) else startService(intent)
+                      Toast.makeText(this, "Floating button started - tap it to start logging", Toast.LENGTH_LONG).show()
+                  }
+                  findViewById<Button>(R.id.testBtn).setOnClickListener {
+                      if (Build.VERSION.SDK_INT >= 23 && !Settings.canDrawOverlays(this)) {
+                          Toast.makeText(this, "Grant overlay permission first", Toast.LENGTH_LONG).show()
+                          val intent = Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + packageName))
+                          startActivity(intent)
+                          return@setOnClickListener
+                      }
+                      val intent = Intent(this, LoggerService::class.java)
+                      if (Build.VERSION.SDK_INT >= 26) startForegroundService(intent) else startService(intent)
+                      Toast.makeText(this, "Tap the blue LOG button, then move the Camera slider. Tap red STOP when done - a full dump saves to Downloads automatically.", Toast.LENGTH_LONG).show()
+                      try {
+                          val cam = packageManager.getLaunchIntentForPackage("com.android.camera")
+                          if (cam != null) startActivity(cam) else Toast.makeText(this, "Could not open Camera app automatically - open it yourself", Toast.LENGTH_LONG).show()
+                      } catch (e: Exception) { Toast.makeText(this, "Open the Camera app yourself", Toast.LENGTH_SHORT).show() }
+                  }
+                  findViewById<Button>(R.id.stopLoggerBtn).setOnClickListener {
+                      stopService(Intent(this, LoggerService::class.java))
+                      Toast.makeText(this, "Floating button stopped", Toast.LENGTH_SHORT).show()
+                  }
+              private fun dumpEverything() {
+                  Thread {
+                      val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
+                      val name = "torch-full-dump-" + stamp + ".txt"
+                      val out = StringBuilder()
+                      out.append("Torch full dump " + stamp + "\n")
+                      out.append("Android " + Build.VERSION.SDK_INT + " model " + Build.MODEL + " " + Build.MANUFACTURER + "\n\n")
+                      out.append("=== CAMERA CHARACTERISTICS (all keys) ===\n")
+                      try {
+                          for (id in cm.cameraIdList) {
+                              out.append("--- camera " + id + " ---\n")
+                              val c = cm.getCameraCharacteristics(id)
+                              for (key in c.keys) {
+                                  try { out.append(key.name + " = " + c.get(key) + "\n") } catch (e: Exception) { out.append(key.name + " = <error " + e.message + ">\n") }
+                              }
+                          }
+                      } catch (e: Exception) { out.append("camera dump error " + e.message + "\n") }
+                      out.append("\n=== LOGCAT (what this app is allowed to see) ===\n")
+                      var logcatLines = 0
+                      var sawCamera = false
+                      try {
+                          val proc = Runtime.getRuntime().exec(arrayOf("logcat", "-d", "-v", "threadtime"))
+                          val br = BufferedReader(InputStreamReader(proc.inputStream))
+                          var line: String?
+                          while (br.readLine().also { line = it } != null) {
+                              out.append(line).append("\n")
+                              logcatLines++
+                              if (line!!.contains("com.android.camera")) sawCamera = true
+                          }
+                          br.close()
+                      } catch (e: Exception) { out.append("logcat error " + e.message + "\n") }
+                      out.append("--- logcat lines=" + logcatLines + " sawCameraApp=" + sawCamera + " ---\n")
+                      if (!sawCamera) {
+                          out.append("FULL LOGCAT NOT GRANTED: this is only Torch's own logs. Android 11+ blocks other apps' logs unless READ_LOGS is granted via wireless debugging / Shizuku / ADB: adb shell pm grant com.example.torch android.permission.READ_LOGS\n")
+                      }
+                      out.append("\n=== SYSFS LEDS (read-only listing) ===\n")
+                      try {
+                          val leds = File("/sys/class/leds")
+                          val names = leds.list() ?: arrayOf<String>()
+                          for (n in names) {
+                              out.append(n + " brightness=" + readFileQuiet("/sys/class/leds/" + n + "/brightness") + " max=" + readFileQuiet("/sys/class/leds/" + n + "/max_brightness") + "\n")
+                          }
+                          if (names.isEmpty()) out.append("no leds listed / not readable\n")
+                      } catch (e: Exception) { out.append("leds error " + e.message + "\n") }
+                      out.append("\n=== TORCH SPY LOG ===\n")
+                      try { val f = logFile(); out.append(if (f.exists()) f.readText() else "no spy log yet\n") } catch (e: Exception) { out.append("spy log error " + e.message + "\n") }
+                      out.append("\n=== END ===\n")
+                      var saved = ""
+                      try {
+                          val values = ContentValues()
+                          values.put(MediaStore.MediaColumns.DISPLAY_NAME, name)
+                          values.put(MediaStore.MediaColumns.MIME_TYPE, "text/plain")
+                          values.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                          val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                          if (uri != null) {
+                              contentResolver.openOutputStream(uri)?.use { it.write(out.toString().toByteArray()) }
+                              saved = name + " saved to Downloads (" + out.length + " chars, logcat lines=" + logcatLines + ")"
+                          } else saved = "Could not create file in Downloads"
+                      } catch (e: Exception) { saved = "Save failed: " + e.message }
+                      runOnUiThread {
+                          logText.text = saved + "\nUpload that file from Downloads to Muse."
+                          Toast.makeText(this, saved, Toast.LENGTH_LONG).show()
+                      }
+                  }.start()
+              }
+
+              private fun readFileQuiet(path: String): String {
+                  return try { File(path).readText().trim() } catch (e: Exception) { "<unreadable>" }
+              }
+
+                  findViewById<Button>(R.id.dumpBtn).setOnClickListener { dumpEverything() }
+                  findViewById<Button>(R.id.viewLogBtn).setOnClickListener {
+                      val f = logFile()
+                      logText.text = if (f.exists()) f.readText().takeLast(6000) else "No log yet. Start the floating button, tap it, do the Camera test, tap it again."
+                  }
+                  findViewById<Button>(R.id.shareLogBtn).setOnClickListener {
+                      val f = logFile()
+                      if (!f.exists()) {
+                          Toast.makeText(this, "No log yet", Toast.LENGTH_SHORT).show()
+                          return@setOnClickListener
+                      }
+                      val send = Intent(Intent.ACTION_SEND)
+                      send.type = "text/plain"
+                      send.putExtra(Intent.EXTRA_SUBJECT, "Torch spy log")
+                      send.putExtra(Intent.EXTRA_TEXT, f.readText())
+                      startActivity(Intent.createChooser(send, "Share log"))
+                  }
+              }
+
+              private fun setUpCameraTorch() {
+                  camTorch = CameraTorch(this) { msg -> runOnUiThread { camInfoText.text = msg } }
+                  camSeek = findViewById(R.id.camSeek)
+                  camLevelText = findViewById(R.id.camLevelText)
+                  camInfoText = findViewById(R.id.camInfoText)
+                  camProbeText = findViewById(R.id.camProbeText)
+                  camToggle = findViewById(R.id.camToggle)
+                  val probe = camTorch.probe()
+                  camProbeText.text = "Camera torch probe: " + probe + ". This opens the camera like the Camera app does, and sets FLASH_MODE_TORCH + FLASH_STRENGTH_LEVEL."
+                  camInfoText.text = "Tap Camera torch on, then move the slider. Every change is now written to the log too."
+                  camSeek.max = if (camTorch.torchMax > 1) camTorch.torchMax - 1 else 0
+                  camSeek.progress = camTorch.torchMax - 1
+                  camLevelText.text = "Camera torch level " + camTorch.torchMax + " of " + camTorch.torchMax
+                  camSeek.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                      override fun onProgressChanged(bar: SeekBar, progress: Int, fromUser: Boolean) {
+                          if (!fromUser) return
+                          camTorch.level = progress + 1
+                          camLevelText.text = "Camera torch level " + camTorch.level + " of " + camTorch.torchMax
+                          if (camTorch.isOn) camTorch.applyLevel(mainHandler)
+                      }
+                      override fun onStartTrackingTouch(bar: SeekBar) {}
+                      override fun onStopTrackingTouch(bar: SeekBar) {
+                          if (camTorch.isOn) camTorch.applyLevel(mainHandler)
+                      }
+                  })
+                  camToggle.setOnClickListener {
+                      if (camTorch.isOn) {
+                          camTorch.turnOff()
+                          camToggle.text = "Turn camera torch on"
+                      } else {
+                          if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+                              ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.CAMERA), 100)
+                              camInfoText.text = "Allow Camera permission, then tap Camera torch on again."
+                              return@setOnClickListener
+                          }
+                          if (torchOn) setTorch(false)
+                          camTorch.turnOn(camTorch.level, mainHandler)
+                          camToggle.text = "Turn camera torch off"
+                      }
+                  }
+              }
+
+              private fun findTorchCamera() {
+                  try {
+                      var bestMax = 1
+                      var bestDefault = 1
+                      var bestId: String? = null
+                      for (id in cm.cameraIdList) {
+                          val c = cm.getCameraCharacteristics(id)
+                          val hasFlash = c.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+                          val isBack = c.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_BACK
+                          if (!hasFlash || !isBack) continue
+                          var thisMax = 1
+                          var thisDefault = 1
+                          if (Build.VERSION.SDK_INT >= 33) {
+                              thisMax = c.get(CameraCharacteristics.FLASH_INFO_STRENGTH_MAXIMUM_LEVEL) ?: 1
+                              thisDefault = c.get(CameraCharacteristics.FLASH_INFO_STRENGTH_DEFAULT_LEVEL) ?: 1
+                          }
+                          debugInfo = debugInfo + "cam " + id + " max=" + thisMax + " def=" + thisDefault + " "
+                          if (bestId == null || thisMax > bestMax) {
+                              bestId = id
+                              bestMax = thisMax
+                              bestDefault = thisDefault
+                          }
+                      }
+                      cameraId = bestId
+                      maxLevel = bestMax
+                      level = bestDefault
+                  } catch (e: Exception) {
+                      cameraId = null
+                  }
+                  if (maxLevel < 1) maxLevel = 1
+                  level = level.coerceIn(1, maxLevel)
+              }
+
+              private fun setUpTorchControls() {
+                  if (cameraId == null) {
+                      toggle.isEnabled = false
+                      seek.isEnabled = false
+                      levelText.text = "No flashlight found"
+                      infoText.text = "This phone does not report a flashlight. Use Screen light below."
+                      return
+                  }
+                  seek.max = if (maxLevel > 1) maxLevel - 1 else 0
+                  seek.isEnabled = maxLevel > 1
+                  infoText.text = if (maxLevel > 1) {
+                      "Your phone supports " + maxLevel + " brightness levels. Camera " + cameraId + ", release the slider to apply a level. " + debugInfo
+                  } else {
+                      "This phone does not offer adjustable flashlight brightness (it needs Android 13 or newer, and support from the phone). Use Screen light below for a dimmable light."
+                  }
+                  toggle.setOnClickListener {
+                      if (!torchOn) {
+                          try { if (::camTorch.isInitialized && camTorch.isOn) { camTorch.turnOff(); camToggle.text = "Turn camera torch on" } } catch (e: Exception) {}
+                      }
+                      setTorch(!torchOn)
+                  }
+                  seek.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                      override fun onProgressChanged(bar: SeekBar, progress: Int, fromUser: Boolean) {
+                          if (!fromUser) return
+                          level = progress + 1
+                          updateLevelText()
+                          if (torchOn) scheduleApplyLevel()
+                      }
+                      override fun onStartTrackingTouch(bar: SeekBar) {}
+                      override fun onStopTrackingTouch(bar: SeekBar) {
+                          applyRunnable?.let { mainHandler.removeCallbacks(it) }
+                          if (torchOn) setTorch(true)
+                      }
+                  })
+                  render()
+              }
+
+              private fun scheduleApplyLevel() {
+                  applyRunnable?.let { mainHandler.removeCallbacks(it) }
+                  val r = Runnable { if (torchOn) setTorch(true) }
+                  applyRunnable = r
+                  mainHandler.postDelayed(r, 200)
+              }
+
+              private fun setTorch(on: Boolean) {
+                  val id = cameraId ?: return
+                  try {
+                      if (!on) {
+                          applyRunnable?.let { mainHandler.removeCallbacks(it) }
+                          cm.setTorchMode(id, false)
+                          return
+                      }
+                      if (Build.VERSION.SDK_INT >= 33 && maxLevel > 1) {
+                          requestedLevel = level
+                          cm.turnOnTorchWithStrengthLevel(id, level)
+                          cm.setTorchMode(id, true)
+                          verifyStrength(id)
+                      } else {
+                          cm.setTorchMode(id, true)
+                      }
+                  } catch (e: Exception) {
+                      infoText.text = "Could not control the flashlight: " + e.message
+                  }
+              }
+
+              private fun verifyStrength(id: String) {
+                  mainHandler.postDelayed({
+                      try {
+                          if (Build.VERSION.SDK_INT < 33) return@postDelayed
+                          val actual = cm.getTorchStrengthLevel(id)
+                          infoText.text = "Requested " + requestedLevel + ", phone reports " + actual + ". " + debugInfo
+                          if (torchOn && actual != requestedLevel) {
+                              cm.setTorchMode(id, false)
+                              mainHandler.postDelayed({
+                                  try {
+                                      cm.turnOnTorchWithStrengthLevel(id, requestedLevel)
+                                      cm.setTorchMode(id, true)
+                                  } catch (e: Exception) {
+                                      infoText.text = "Could not control the flashlight: " + e.message
+                                  }
+                              }, 120)
+                          }
+                      } catch (e: Exception) {
+                      }
+                  }, 250)
+              }
+
+              private fun updateLevelText() {
+                  levelText.text = if (maxLevel > 1) {
+                      "Brightness " + (level * 100 / maxLevel) + "%  (level " + level + " of " + maxLevel + ")"
+                  } else {
+                      "Brightness is fixed on this phone"
+                  }
+              }
+
+              private fun render() {
+                  toggle.text = if (torchOn) "Turn off" else "Turn on"
+                  seek.progress = level - 1
+                  updateLevelText()
+              }
+
+              private fun setUpScreenLight() {
+                  backCallback = object : OnBackPressedCallback(false) {
+                      override fun handleOnBackPressed() {
+                          closeScreenLight()
+                      }
+                  }
+                  onBackPressedDispatcher.addCallback(this, backCallback)
+                  screenSeek.max = 95
+                  screenSeek.progress = 95
+                  screenSeek.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                      override fun onProgressChanged(bar: SeekBar, progress: Int, fromUser: Boolean) {
+                          applyScreenBrightness()
+                      }
+                      override fun onStartTrackingTouch(bar: SeekBar) {}
+                      override fun onStopTrackingTouch(bar: SeekBar) {}
+                  })
+                  findViewById<Button>(R.id.screenBtn).setOnClickListener { openScreenLight() }
+                  findViewById<Button>(R.id.closeBtn).setOnClickListener { closeScreenLight() }
+              }
+
+              private fun applyScreenBrightness() {
+                  val lp = window.attributes
+                  lp.screenBrightness = (screenSeek.progress + 5) / 100f
+                  window.attributes = lp
+              }
+
+              private fun openScreenLight() {
+                  overlay.visibility = View.VISIBLE
+                  backCallback.isEnabled = true
+                  applyScreenBrightness()
+              }
+
+              private fun closeScreenLight() {
+                  overlay.visibility = View.GONE
+                  backCallback.isEnabled = false
+                  val lp = window.attributes
+                  lp.screenBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+                  window.attributes = lp
+              }
+
+              override fun onDestroy() {
+                  super.onDestroy()
+                  try { if (::camTorch.isInitialized) camTorch.turnOff() } catch (e: Exception) {}
+                  cm.unregisterTorchCallback(torchCallback)
+                  if (isFinishing) {
+                      val id = cameraId
+                      if (id != null) {
+                          try {
+                              cm.setTorchMode(id, false)
+                          } catch (e: Exception) {
+                          }
+                      }
+                  }
+              }
+          }
+          EOF_FILE
+          cat > torch/app/src/main/res/layout/activity_main.xml <<'EOF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              xmlns:app="http://schemas.android.com/apk/res-auto"
+              android:layout_width="match_parent"
+              android:layout_height="match_parent"
+              android:background="#0B0F14"
+              android:keepScreenOn="true">
+
+              <ScrollView
+                  android:layout_width="match_parent"
+                  android:layout_height="match_parent">
+              <LinearLayout
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:orientation="vertical"
+                  android:padding="24dp">
+
+                  <TextView
+                      android:layout_width="wrap_content"
+                      android:layout_height="wrap_content"
+                      android:text="Torch"
+                      android:textColor="#FFFFFF"
+                      android:textSize="28sp"
+                      android:textStyle="bold" />
+
+                  <Button
+                      android:id="@+id/toggle"
+                      android:layout_width="match_parent"
+                      android:layout_height="120dp"
+                      android:layout_marginTop="24dp"
+                      android:backgroundTint="#FFB300"
+                      android:text="Turn on"
+                      android:textColor="#1A1200"
+                      android:textSize="28sp"
+                      android:textStyle="bold"
+                      app:cornerRadius="28dp" />
+
+                  <TextView
+                      android:id="@+id/levelText"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:layout_marginTop="24dp"
+                      android:textColor="#FFFFFF"
+                      android:textSize="18sp" />
+
+                  <SeekBar
+                      android:id="@+id/seek"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:paddingTop="16dp"
+                      android:paddingBottom="16dp"
+                      android:progressTint="#FFB300"
+                      android:thumbTint="#FFB300" />
+
+                  <TextView
+                      android:id="@+id/infoText"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:layout_marginTop="8dp"
+                      android:textColor="#9FB0BE"
+                      android:textSize="14sp" />
+
+                  <Button
+                      android:id="@+id/screenBtn"
+                      android:layout_width="match_parent"
+                      android:layout_height="56dp"
+                      android:layout_marginTop="24dp"
+                      android:backgroundTint="#1E2A35"
+                      android:text="Screen light"
+                      android:textColor="#FFFFFF"
+                      app:cornerRadius="16dp" />
+
+                  <TextView
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:layout_marginTop="28dp"
+                      android:text="Torch spy - floating logger"
+                      android:textColor="#FFFFFF"
+                      android:textSize="18sp"
+                      android:textStyle="bold" />
+
+                  <TextView
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:layout_marginTop="8dp"
+                      android:text="Standard test: tap Start camera test, tap the blue LOG button, move the Camera Lighting slider 1 to 7 and back, tap the red STOP button. A full dump saves to Downloads automatically - upload that file to Muse."
+                      android:textColor="#9FB0BE"
+                      android:textSize="14sp" />
+
+                  <Button
+                      android:id="@+id/overlayBtn"
+                      android:layout_width="match_parent"
+                      android:layout_height="56dp"
+                      android:layout_marginTop="12dp"
+                      android:backgroundTint="#1E2A35"
+                      android:text="1. Allow display over other apps"
+                      android:textColor="#FFFFFF"
+                      app:cornerRadius="16dp" />
+
+                  <Button
+                      android:id="@+id/usageBtn"
+                      android:layout_width="match_parent"
+                      android:layout_height="56dp"
+                      android:layout_marginTop="8dp"
+                      android:backgroundTint="#1E2A35"
+                      android:text="2. Allow usage access (names the Camera app)"
+                      android:textColor="#FFFFFF"
+                      app:cornerRadius="16dp" />
+
+                  <Button
+                      android:id="@+id/testBtn"
+                      android:layout_width="match_parent"
+                      android:layout_height="56dp"
+                      android:layout_marginTop="8dp"
+                      android:backgroundTint="#D32F2F"
+                      android:text="Start camera test - logging + open Camera"
+                      android:textColor="#FFFFFF"
+                      app:cornerRadius="16dp" />
+
+                  <Button
+                      android:id="@+id/startLoggerBtn"
+                      android:layout_width="match_parent"
+                      android:layout_height="56dp"
+                      android:layout_marginTop="8dp"
+                      android:backgroundTint="#1E88E5"
+                      android:text="3. Start floating button"
+                      android:textColor="#FFFFFF"
+                      app:cornerRadius="16dp" />
+
+                  <Button
+                      android:id="@+id/stopLoggerBtn"
+                      android:layout_width="match_parent"
+                      android:layout_height="56dp"
+                      android:layout_marginTop="8dp"
+                      android:backgroundTint="#1E2A35"
+                      android:text="Stop floating button"
+                      android:textColor="#FFFFFF"
+                      app:cornerRadius="16dp" />
+
+                  <Button
+                      android:id="@+id/dumpBtn"
+                      android:layout_width="match_parent"
+                      android:layout_height="56dp"
+                      android:layout_marginTop="8dp"
+                      android:backgroundTint="#D32F2F"
+                      android:text="Dump everything to Downloads"
+                      android:textColor="#FFFFFF"
+                      app:cornerRadius="16dp" />
+
+                  <Button
+                      android:id="@+id/viewLogBtn"
+                      android:layout_width="match_parent"
+                      android:layout_height="56dp"
+                      android:layout_marginTop="8dp"
+                      android:backgroundTint="#1E2A35"
+                      android:text="View last log"
+                      android:textColor="#FFFFFF"
+                      app:cornerRadius="16dp" />
+
+                  <Button
+                      android:id="@+id/shareLogBtn"
+                      android:layout_width="match_parent"
+                      android:layout_height="56dp"
+                      android:layout_marginTop="8dp"
+                      android:backgroundTint="#1E2A35"
+                      android:text="Share log"
+                      android:textColor="#FFFFFF"
+                      app:cornerRadius="16dp" />
+
+                  <TextView
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:layout_marginTop="28dp"
+                      android:text="Camera torch - like the Camera app"
+                      android:textColor="#FFFFFF"
+                      android:textSize="18sp"
+                      android:textStyle="bold" />
+
+                  <TextView
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:layout_marginTop="8dp"
+                      android:text="This opens the camera and drives the flash from inside a camera session, the way Video mode does. Try levels 7 down to 1 - the Camera app showed 7 levels, not 4."
+                      android:textColor="#9FB0BE"
+                      android:textSize="14sp" />
+
+                  <Button
+                      android:id="@+id/camToggle"
+                      android:layout_width="match_parent"
+                      android:layout_height="56dp"
+                      android:layout_marginTop="12dp"
+                      android:backgroundTint="#FFB300"
+                      android:text="Turn camera torch on"
+                      android:textColor="#1A1200"
+                      app:cornerRadius="16dp" />
+
+                  <TextView
+                      android:id="@+id/camProbeText"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:layout_marginTop="12dp"
+                      android:textColor="#9FB0BE"
+                      android:textSize="14sp" />
+
+                  <TextView
+                      android:id="@+id/camLevelText"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:layout_marginTop="12dp"
+                      android:textColor="#FFFFFF"
+                      android:textSize="18sp" />
+
+                  <SeekBar
+                      android:id="@+id/camSeek"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:paddingTop="16dp"
+                      android:paddingBottom="16dp"
+                      android:progressTint="#FFB300"
+                      android:thumbTint="#FFB300" />
+
+                  <TextView
+                      android:id="@+id/camInfoText"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:layout_marginTop="8dp"
+                      android:textColor="#9FB0BE"
+                      android:textSize="14sp" />
+
+                  <TextView
+                      android:id="@+id/logText"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:layout_marginTop="12dp"
+                      android:textColor="#9FB0BE"
+                      android:textSize="13sp" />
+              </LinearLayout>
+              </ScrollView>
+
+              <FrameLayout
+                  android:id="@+id/overlay"
+                  android:layout_width="match_parent"
+                  android:layout_height="match_parent"
+                  android:background="#FFFFFF"
+                  android:clickable="true"
+                  android:focusable="true"
+                  android:visibility="gone">
+
+                  <Button
+                      android:id="@+id/closeBtn"
+                      android:layout_width="wrap_content"
+                      android:layout_height="56dp"
+                      android:layout_gravity="top|end"
+                      android:layout_margin="24dp"
+                      android:backgroundTint="#1E2A35"
+                      android:text="Close"
+                      android:textColor="#FFFFFF"
+                      app:cornerRadius="16dp" />
+
+                  <LinearLayout
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:layout_gravity="bottom"
+                      android:orientation="vertical"
+                      android:padding="24dp">
+
+                      <TextView
+                          android:layout_width="wrap_content"
+                          android:layout_height="wrap_content"
+                          android:text="Screen brightness"
+                          android:textColor="#15212B"
+                          android:textSize="16sp" />
+
+                      <SeekBar
+                          android:id="@+id/screenSeek"
+                          android:layout_width="match_parent"
+                          android:layout_height="wrap_content"
+                          android:paddingTop="16dp"
+                          android:paddingBottom="16dp" />
+                  </LinearLayout>
+              </FrameLayout>
+
+          </FrameLayout>
+          EOF_FILE
+          cat > torch/app/src/main/res/values/strings.xml <<'EOF_FILE'
+          <resources>
+              <string name="app_name">Torch</string>
+          </resources>
+          EOF_FILE
+          cat > torch/app/src/main/res/values/themes.xml <<'EOF_FILE'
+          <resources>
+              <style name="Theme.Torch" parent="Theme.MaterialComponents.DayNight.NoActionBar" />
+          </resources>
+          EOF_FILE
+          cat > torch/build.gradle.kts <<'EOF_FILE'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF_FILE
+          cat > torch/gradle.properties <<'EOF_FILE'
+          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          kotlin.code.style=official
+          android.nonTransitiveRClass=true
+          EOF_FILE
+          cat > torch/settings.gradle.kts <<'EOF_FILE'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "Torch"
+          include(":app")
+          EOF_FILE
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+
+      - name: Build debug APK
+        working-directory: torch
+        run: gradle assembleDebug --no-daemon
+
+      - name: Publish APK as a release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp torch/app/build/outputs/apk/debug/app-debug.apk Torch.apk
+          gh release create "torch-${{ github.run_number }}" Torch.apk --repo "${{ github.repository }}" --title "Torch build ${{ github.run_number }}" --notes "Debug build of the Torch flashlight app v1.7 - logging button auto-dumps to Downloads."
