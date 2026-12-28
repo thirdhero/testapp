@@ -29,8 +29,8 @@ jobs:
                   applicationId = "com.example.torch"
                   minSdk = 24
                   targetSdk = 34
-                  versionCode = 2
-                  versionName = "1.1"
+                  versionCode = 3
+                  versionName = "1.2"
               }
 
               buildTypes {
@@ -106,6 +106,7 @@ jobs:
               private val mainHandler = Handler(Looper.getMainLooper())
               private var applyRunnable: Runnable? = null
               private var requestedLevel = 1
+              private var debugInfo = ""
 
               private lateinit var toggle: Button
               private lateinit var seek: SeekBar
@@ -165,6 +166,7 @@ jobs:
                               thisMax = c.get(CameraCharacteristics.FLASH_INFO_STRENGTH_MAXIMUM_LEVEL) ?: 1
                               thisDefault = c.get(CameraCharacteristics.FLASH_INFO_STRENGTH_DEFAULT_LEVEL) ?: 1
                           }
+                          debugInfo = debugInfo + "cam " + id + " max=" + thisMax + " def=" + thisDefault + " "
                           if (bestId == null || thisMax > bestMax) {
                               bestId = id
                               bestMax = thisMax
@@ -193,7 +195,7 @@ jobs:
                   seek.max = if (maxLevel > 1) maxLevel - 1 else 0
                   seek.isEnabled = maxLevel > 1
                   infoText.text = if (maxLevel > 1) {
-                      "Your phone supports " + maxLevel + " brightness levels. Camera " + cameraId + ", release the slider to apply a level."
+                      "Your phone supports " + maxLevel + " brightness levels. Camera " + cameraId + ", release the slider to apply a level. " + debugInfo
                   } else {
                       "This phone does not offer adjustable flashlight brightness (it needs Android 13 or newer, and support from the phone). Use Screen light below for a dimmable light."
                   }
@@ -236,6 +238,7 @@ jobs:
                       if (Build.VERSION.SDK_INT >= 33 && maxLevel > 1) {
                           requestedLevel = level
                           cm.turnOnTorchWithStrengthLevel(id, level)
+                          cm.setTorchMode(id, true)
                           verifyStrength(id)
                       } else {
                           cm.setTorchMode(id, true)
@@ -250,11 +253,13 @@ jobs:
                       try {
                           if (Build.VERSION.SDK_INT < 33) return@postDelayed
                           val actual = cm.getTorchStrengthLevel(id)
+                          infoText.text = "Requested " + requestedLevel + ", phone reports " + actual + ". " + debugInfo
                           if (torchOn && actual != requestedLevel) {
                               cm.setTorchMode(id, false)
                               mainHandler.postDelayed({
                                   try {
                                       cm.turnOnTorchWithStrengthLevel(id, requestedLevel)
+                                      cm.setTorchMode(id, true)
                                   } catch (e: Exception) {
                                       infoText.text = "Could not control the flashlight: " + e.message
                                   }
@@ -465,62 +470,4 @@ jobs:
           cat > torch/app/src/main/res/values/strings.xml <<'EOF_FILE'
           <resources>
               <string name="app_name">Torch</string>
-          </resources>
-          EOF_FILE
-          cat > torch/app/src/main/res/values/themes.xml <<'EOF_FILE'
-          <resources>
-              <style name="Theme.Torch" parent="Theme.MaterialComponents.DayNight.NoActionBar" />
-          </resources>
-          EOF_FILE
-          cat > torch/build.gradle.kts <<'EOF_FILE'
-          plugins {
-              id("com.android.application") version "8.5.2" apply false
-              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
-          }
-          EOF_FILE
-          cat > torch/gradle.properties <<'EOF_FILE'
-          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
-          android.useAndroidX=true
-          kotlin.code.style=official
-          android.nonTransitiveRClass=true
-          EOF_FILE
-          cat > torch/settings.gradle.kts <<'EOF_FILE'
-          pluginManagement {
-              repositories {
-                  google()
-                  mavenCentral()
-                  gradlePluginPortal()
-              }
-          }
-          dependencyResolutionManagement {
-              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
-              repositories {
-                  google()
-                  mavenCentral()
-              }
-          }
-          rootProject.name = "Torch"
-          include(":app")
-          EOF_FILE
-
-      - name: Set up Java
-        uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: "17"
-
-      - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: "8.9"
-
-      - name: Build debug APK
-        working-directory: torch
-        run: gradle assembleDebug --no-daemon
-
-      - name: Publish APK as a release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          cp torch/app/build/outputs/apk/debug/app-debug.apk Torch.apk
-          gh release create "torch-${{ github.run_number }}" Torch.apk --repo "${{ github.repository }}" --title "Torch build ${{ github.run_number }}" --notes "Debug build of the Torch flashlight app."
+        
